@@ -1,89 +1,29 @@
-// import { Server } from "socket.io";
-// import { Server as HttpServer } from "http";
-// import getUserDetail from "./app/helper/getUserDetail";
-// import { success } from "zod";
-// const httpStatus = require("http-status").default;
 
-
-// let connectedUser=[]
-// const userIdToGetSocketId = new Map<String,String>()
-// const socketIdToGetUserId = new Map<String,String>()
-
-// const getSocketId=(userId:string)=>{
-//   const socketId =userIdToGetSocketId.get(userId)
-
-//   return socketId;
-// }
-// const getUserId=(socketId:string)=>{
-//   const UserId =socketIdToGetUserId.get(socketId)
-
-//   return UserId;
-// }
-// const initiatSocketServer = (server: HttpServer) => {
-//   const io = new Server(server, {
-//     cors: {
-//       origin: "*",
-//     },
-//   });
-
-//   io.on("connection", (socket) => {
-    
-//     const token = socket?.handshake?.auth?.token || socket?.handshake?.headers?.token 
-//     const user:any = getUserDetail(token);
-//     userIdToGetSocketId.set(user?.id , socket?.id)
-//     socketIdToGetUserId.set(socket?.id , user?.id)
-//     connectedUser.push(user?.id);
-
-//     socket.join(user?.id)
-
-//     socket.on("onlineUser", (data ,callback)=>{
-
-//       io.emit("onlineUser",connectedUser)
-
-//       if(callback){
-//         callback({
-//           success:true,
-//           message:"",
-//           data:connectedUser
-
-//         })
-//       }
-
-//     })
-    
-//     console.log("a user connected");
-
-//     socket.on("join", async (data) => {
-//       io.emit("getData", {
-//         data: `My Name is : ${data?.name}`,
-//         email: "example@gail.com",
-//       });
-//       console.log(data);
-//     });
-
-//     socket.on("disconnect", () => {
-//       console.log("user disconnected");
-//       userIdToGetSocketId.delete(user?.id)
-//       socketIdToGetUserId.delete(socket?.id)
-//     });
-//   });
-
-//   return io;
-// };
-
-// export default initiatSocketServer;
-
-
-
-import { Server } from "socket.io";
+import { Server, Socket } from "socket.io";
 import { Server as HttpServer } from "http";
 import getUserDetail from "./app/helper/getUserDetail";
 import prisma from "./app/config/prisma";
-// import prisma from "./config/prisma";
 
 let io: Server;
 
 const userSockets = new Map<string, Set<string>>();
+
+const getGroupRoom = (groupId: string) => `group:${groupId}`;
+
+type Ack = (response: {
+  success: boolean;
+  message: string;
+  data?: any;
+}) => void;
+
+const respond = (
+  callback: Ack | undefined,
+  success: boolean,
+  message: string,
+  data?: any
+) => {
+  callback?.({ success, message, data });
+};
 
 export const getIO = () => {
   if (!io) {
@@ -93,21 +33,66 @@ export const getIO = () => {
   return io;
 };
 
+const getOnlineUsers = () => Array.from(userSockets.keys());
+
+const isGroupMember = async (groupId: string, userId: string) => {
+  return prisma.groupMember.findUnique({
+    where: {
+      groupId_userId: {
+        groupId,
+        userId,
+      },
+    },
+  });
+};
+
+/**
+ * Call this from your group REST controller
+ * when an admin removes a member.
+ */
+export const notifyGroupMemberRemoved = (
+  groupId: string,
+  userId: string
+) => {
+  if (!io) return;
+
+  const room = getGroupRoom(groupId);
+
+  // Notify all devices of the removed user.
+  io.to(userId).emit("member:removed", {
+    groupId,
+    message: "You have been removed from this group",
+  });
+
+  // Remove all devices from the group room.
+  io.in(userId).socketsLeave(room);
+
+  // Notify remaining group members.
+  io.to(room).emit("presence:update", {
+    groupId,
+    userId,
+    isOnline: false,
+  });
+};
+
 const initiateSocketServer = (server: HttpServer) => {
   io = new Server(server, {
     cors: {
-      origin: "*", // Production-এ frontend domain বসাবে
+      origin: "*",
       methods: ["GET", "POST"],
     },
   });
 
-  io.on("connection", async (socket) => {
+  io.on("connection", async (socket: Socket) => {
+    let userId: string | null = null;
+
     try {
+      // Authentication
       const token =
         socket.handshake.auth?.token ||
         socket.handshake.headers?.token;
 
-      if (!token) {
+      if (!token || typeof token !== "string") {
         socket.disconnect();
         return;
       }
@@ -119,9 +104,9 @@ const initiateSocketServer = (server: HttpServer) => {
         return;
       }
 
-      const userId = String(user.id);
+      userId = String(user.id);
 
-      // User room
+      // Personal user room
       socket.join(userId);
 
       // Multiple devices support
@@ -131,62 +116,332 @@ const initiateSocketServer = (server: HttpServer) => {
 
       userSockets.get(userId)!.add(socket.id);
 
-      const getOnlineUsers = () =>
-        Array.from(userSockets.keys());
-
       io.emit("onlineUser", getOnlineUsers());
 
       console.log("Socket connected:", userId);
 
-      // Typing indicator
-      socket.on("typing", async ({ chatId, isTyping }) => {
-        try {
-          if (!chatId) return;
+      // =====================================
+      // GROUP: JOIN
+      // =====================================
 
-          const chat = await prisma.chat.findFirst({
-            where: {
-              id: chatId,
-              participant: {
-                some: { userId },
-              },
-            },
-            include: {
-              participant: true,
-            },
-          });
+      socket.on(
+        "group:join",
+        async (
+          { groupId }: { groupId: string },
+          callback?: Ack
+        ) => {
+          try {
+            if (!groupId) {
+              return respond(callback, false, "Group ID is required");
+            }
 
-          if (!chat) return;
+            const member = await isGroupMember(groupId, userId!);
 
-          const receiver = chat.participant.find(
-            (p) => p.userId !== userId
-          );
+            if (!member) {
+              return respond(
+                callback,
+                false,
+                "You are not a member of this group"
+              );
+            }
 
-          if (!receiver) return;
+            const room = getGroupRoom(groupId);
 
-          // Send typing status to receiver
-          io.to(receiver.userId).emit("typing", {
-            chatId,
-            senderId: userId,
-            isTyping: Boolean(isTyping),
-          });
-        } catch (error) {
-          console.error("Typing error:", error);
+            await socket.join(room);
+
+            socket.to(room).emit("presence:update", {
+              groupId,
+              userId,
+              isOnline: true,
+            });
+
+            respond(callback, true, "Joined group successfully", {
+              groupId,
+            });
+
+          } catch (error) {
+            console.error("Group join error:", error);
+            respond(callback, false, "Failed to join group");
+          }
         }
+      );
+
+      // =====================================
+      // GROUP: LEAVE
+      // =====================================
+
+      socket.on(
+        "group:leave",
+        async (
+          { groupId }: { groupId: string },
+          callback?: Ack
+        ) => {
+          try {
+            if (!groupId) {
+              return respond(callback, false, "Group ID is required");
+            }
+
+            const room = getGroupRoom(groupId);
+
+            await socket.leave(room);
+
+            respond(callback, true, "Left group successfully", {
+              groupId,
+            });
+
+          } catch (error) {
+            console.error("Group leave error:", error);
+            respond(callback, false, "Failed to leave group");
+          }
+        }
+      );
+
+      // =====================================
+      // GROUP: SEND MESSAGE
+      // =====================================
+
+      socket.on(
+        "message:send",
+        async (
+          {
+            groupId,
+            content,
+          }: {
+            groupId: string;
+            content: string;
+          },
+          callback?: Ack
+        ) => {
+          try {
+            if (!groupId || !content?.trim()) {
+              return respond(
+                callback,
+                false,
+                "Group ID and message are required"
+              );
+            }
+
+            // Verify membership
+            const member = await isGroupMember(groupId, userId!);
+
+            if (!member) {
+              return respond(
+                callback,
+                false,
+                "You are not a member of this group"
+              );
+            }
+
+            // Verify socket joined the room
+            const room = getGroupRoom(groupId);
+
+            if (!socket.rooms.has(room)) {
+              return respond(
+                callback,
+                false,
+                "Join the group before sending messages"
+              );
+            }
+
+            // Save message in database
+            const message = await prisma.message.create({
+              data: {
+                groupId,
+                senderId: userId!,
+                text: content.trim(),
+                type: "TEXT",
+              },
+            });
+
+            // Send message to all group members
+            io.to(room).emit("message:new", message);
+
+            respond(
+              callback,
+              true,
+              "Message sent successfully",
+              message
+            );
+
+          } catch (error) {
+            console.error("Group message error:", error);
+            respond(callback, false, "Failed to send message");
+          }
+        }
+      );
+
+      // =====================================
+      // GROUP: TYPING START / STOP
+      // =====================================
+
+      const handleTyping = async (
+        groupId: string,
+        isTyping: boolean
+      ) => {
+        try {
+          if (!groupId) return;
+
+          const member = await isGroupMember(groupId, userId!);
+
+          if (!member) return;
+
+          const room = getGroupRoom(groupId);
+
+          if (!socket.rooms.has(room)) return;
+
+          socket.to(room).emit("typing:update", {
+            groupId,
+            userId,
+            isTyping,
+          });
+
+        } catch (error) {
+          console.error("Group typing error:", error);
+        }
+      };
+
+      socket.on("typing:start", ({ groupId }) => {
+        handleTyping(groupId, true);
       });
 
+      socket.on("typing:stop", ({ groupId }) => {
+        handleTyping(groupId, false);
+      });
+
+      // =====================================
+      // GROUP: ONLINE MEMBERS
+      // =====================================
+
+      socket.on(
+        "group:online-members",
+        async (
+          { groupId }: { groupId: string },
+          callback?: Ack
+        ) => {
+          try {
+            if (!groupId) {
+              return respond(callback, false, "Group ID is required");
+            }
+
+            const member = await isGroupMember(groupId, userId!);
+
+            if (!member) {
+              return respond(
+                callback,
+                false,
+                "You are not a member of this group"
+              );
+            }
+
+            const members = await prisma.groupMember.findMany({
+              where: { groupId },
+              select: { userId: true },
+            });
+
+            const onlineMembers = members
+              .filter((member) => userSockets.has(member.userId))
+              .map((member) => member.userId);
+
+            respond(
+              callback,
+              true,
+              "Online members fetched successfully",
+              onlineMembers
+            );
+
+          } catch (error) {
+            console.error("Online members error:", error);
+            respond(callback, false, "Failed to fetch online members");
+          }
+        }
+      );
+
+      // =====================================
+      // EXISTING CHAT TYPING
+      // =====================================
+
+    
+socket.on(
+  "typing",
+  async ({
+    chatId,
+    isTyping,
+  }: {
+    chatId: string;
+    isTyping: boolean;
+  }) => {
+    try {
+      if (!chatId || !userId) return;
+
+      const chat = await prisma.chat.findFirst({
+        where: {
+          id: chatId,
+          participant: {
+            some: {
+              userId,
+            },
+          },
+        },
+        include: {
+          participant: true,
+        },
+      });
+
+      if (!chat) return;
+
+      const receiver = chat.participant.filter(
+        (participant) => participant.userId !== userId
+      );
+
+      if (!receiver.length) return;
+
+      receiver.forEach((participant) => {
+        io.to(participant.userId).emit("typing", {
+          chatId,
+          senderId: userId,
+          isTyping: Boolean(isTyping),
+        });
+      });
+    } catch (error) {
+      console.error("Personal chat typing error:", error);
+    }
+  }
+);
+
+
+      // =====================================
+      // DISCONNECT
+      // =====================================
+
       socket.on("disconnect", () => {
+        if (!userId) return;
+
         const sockets = userSockets.get(userId);
 
         sockets?.delete(socket.id);
 
-        if (sockets?.size === 0) {
+        // User is offline only when all devices disconnect.
+        if (!sockets || sockets.size === 0) {
           userSockets.delete(userId);
-        }
 
-        io.emit("onlineUser", getOnlineUsers());
+          // Notify all connected users.
+          io.emit("onlineUser", getOnlineUsers());
+
+          // Notify all groups this socket was connected to.
+          for (const room of socket.rooms) {
+            if (room.startsWith("group:")) {
+              io.to(room).emit("presence:update", {
+                groupId: room.replace("group:", ""),
+                userId,
+                isOnline: false,
+              });
+            }
+          }
+        }
 
         console.log("Socket disconnected:", userId);
       });
+
     } catch (error) {
       console.error("Socket authentication error:", error);
       socket.disconnect();

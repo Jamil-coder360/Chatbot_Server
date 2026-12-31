@@ -5,6 +5,8 @@ import { authRoutes } from "../modules/auth/auth.route";
 import { notificationRoute } from "../modules/notification/notification.route";
 import { contentRouter } from "../modules/content/content.route";
 import { chatRouter } from "../modules/chat/chat.route";
+import path from "node:path";
+import { groupRouter } from "../modules/group/group.route";
 
 const router:Router = Router();
 
@@ -31,6 +33,9 @@ const moduleroute = [
   {
   path: "/chats",
   route: chatRouter,
+},{
+  path: "/groups",
+  route: groupRouter
 }
     
 ];
